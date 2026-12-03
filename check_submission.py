@@ -157,26 +157,17 @@ def _check(path, prompts_dir, max_typical):
     if not missing:
         agents = pr.discover_agents(prompts_dir)
         for aid, a in sorted(agents.items()):
-            core = pr.extract_core_sections(a.raw, source_filename=a.path.name)
-            filled = pr.fill_placeholders(core, text)
-            slot = pr.takes_project_description(core) if hasattr(pr, "takes_project_description") else (text in filled)
-            if text in filled:
-                how = "in its prompt"
-            elif hasattr(pr, "takes_project_description") and not slot:
-                how = "with its request"
+            try:
+                system = a.prepare_context(text)
+            except pr.ModelCallError as e:
+                r.add("FAIL", f"Agent {aid}", str(e))
+                continue
+            # Estimate a handoff of three earlier outputs using representative labels.
+            per_output = pr.earlier_work_room(system, [aid] * 3) // 3
+            if per_output < pr.MIN_EARLIER_OUTPUT_CHARS:
+                r.add("WARN", f"Agent {aid}", "gets the text in its prompt, but leaves almost no room for earlier work")
             else:
-                how = None
-            lead_len = 0 if how != "with its request" else len(text) + 24
-            room = (pr.INPUT_TOKEN_BUDGET * pr.CHARS_PER_TOKEN - len(filled) - lead_len
-                    - len("Proceed with the task as specified above.") - 300)
-            per_output = room // 3                                 # the last agent sees ~3 earlier outputs
-            if how is None:
-                r.add("FAIL", f"Agent {aid}",
-                      "never receives the team's text (update prompt_router.py to the version that handles this)")
-            elif per_output < 1500:
-                r.add("WARN", f"Agent {aid}", f"gets the text {how}, but leaves almost no room for earlier work")
-            else:
-                r.add("PASS", f"Agent {aid}", f"gets the text {how}; room for earlier work: about {per_output:,} characters each")
+                r.add("PASS", f"Agent {aid}", f"gets the text in its prompt; room for earlier work: about {per_output:,} characters each")
 
         # --- cost --------------------------------------------------------------------
         try:

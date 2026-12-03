@@ -93,8 +93,20 @@ SECTION_NAME_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 
-# Placeholders may be written [NAME] (the class template style) or {{NAME}}.
-PLACEHOLDER_RE = re.compile(r"\{\{([A-Z0-9_]+)\}\}|\[([A-Z][A-Z0-9_]{2,})\]")
+# Description names also accept mixed case in braces. Keep square brackets
+# restricted to the legacy form so ordinary Markdown references are preserved.
+PLACEHOLDER_RE = re.compile(
+    r"\{\{([A-Z0-9_]+|[A-Za-z0-9_]*(?i:DESCRIPTION)[A-Za-z0-9_]*)\}\}"
+    r"|\[([A-Z][A-Z0-9_]{2,})\]"
+)
+
+AGENT_USER_MESSAGE = "Proceed with the task as specified above."
+EARLIER_WORK_INTRO = (
+    "\n\nThe following work was already produced earlier in this "
+    "project. Treat it as input where it is relevant.\n\n"
+)
+EARLIER_WORK_HEADING = "### Earlier work: {}\n"
+MIN_EARLIER_OUTPUT_CHARS = 1500
 
 
 # ---------------------------------------------------------------------------
@@ -208,6 +220,24 @@ class Agent:
         self.role = role
         self.task = task
 
+    def prepare_context(self, project_description):
+        """Build and budget the mandatory system prompt shared by every attempt."""
+        core = extract_core_sections(self.raw, source_filename=self.path.name)
+        system = fill_placeholders(core, project_description)
+        if project_description not in system:
+            system += f"\n\n## Project description\n\n{project_description}"
+
+        chars = len(system) + len(AGENT_USER_MESSAGE)
+        if chars > INPUT_TOKEN_BUDGET * CHARS_PER_TOKEN:
+            tokens = (chars + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN
+            raise ModelCallError(
+                f"{self.id}: the mandatory prompt and complete project description "
+                f"need about {tokens:,} input tokens, exceeding the configured "
+                f"{INPUT_TOKEN_BUDGET:,}-token input budget. "
+                "Increase INPUT_TOKEN_BUDGET if the provider allows it, or shorten the inputs."
+            )
+        return system
+
     def run(self, project_description, prior_work=None, max_tokens=None):
         """
         Fill the prompt and call the model. prior_work is a list of
@@ -216,8 +246,7 @@ class Agent:
         request is too large, retry with less earlier work (60%, then 30%)
         before giving up.
         """
-        core = extract_core_sections(self.raw, source_filename=self.path.name)
-        filled = fill_placeholders(core, project_description)
+        filled = self.prepare_context(project_description)
         compacted = [(aid, compact_for_handoff(out)) for aid, out in (prior_work or [])]
         scales = (1.0, 0.6, 0.3) if compacted else (1.0,)
         for attempt, scale in enumerate(scales, start=1):
@@ -231,24 +260,15 @@ class Agent:
                       f"retrying with less earlier work ({int(scales[attempt] * 100)}%).")
 
     def _build_user_message(self, filled, prior_work, scale):
-        user_msg = "Proceed with the task as specified above."
         if not prior_work:
-            return user_msg
-        intro = (
-            "\n\nThe following work was already produced earlier in this "
-            "project. Treat it as input where it is relevant.\n\n"
-        )
-        # Whatever room is left after this agent's own prompt is shared
-        # equally among the earlier outputs. 300 chars of slack covers
-        # the "### Earlier work" labels.
-        room = (INPUT_TOKEN_BUDGET * CHARS_PER_TOKEN
-                - len(filled) - len(user_msg) - len(intro) - 300)
+            return AGENT_USER_MESSAGE
+        room = earlier_work_room(filled, [aid for aid, _ in prior_work])
         per_output = int(room * scale) // len(prior_work)
-        if per_output < 1500:
+        if per_output < MIN_EARLIER_OUTPUT_CHARS:
             print(f"  [size] {self.id}'s own prompt leaves almost no room "
                   f"for earlier work under the {INPUT_TOKEN_BUDGET}-token "
                   f"budget, so none is passed in this time.")
-            return user_msg
+            return AGENT_USER_MESSAGE
         blocks = []
         for agent_id, output in prior_work:
             if len(output) > per_output:
@@ -256,8 +276,16 @@ class Agent:
                       f"{len(output)} to ~{per_output} characters to "
                       f"fit the model's size limit.")
                 output = trim_middle(output, per_output)
-            blocks.append(f"### Earlier work: {agent_id}\n{output}")
-        return user_msg + intro + "\n\n".join(blocks)
+            blocks.append(EARLIER_WORK_HEADING.format(agent_id) + output)
+        return AGENT_USER_MESSAGE + EARLIER_WORK_INTRO + "\n\n".join(blocks)
+
+
+def earlier_work_room(system, agent_ids):
+    """Return the character allowance for earlier outputs after message overhead."""
+    headings = sum(len(EARLIER_WORK_HEADING.format(aid)) for aid in agent_ids)
+    separators = 2 * (len(agent_ids) - 1)
+    return (INPUT_TOKEN_BUDGET * CHARS_PER_TOKEN - len(system)
+            - len(AGENT_USER_MESSAGE) - len(EARLIER_WORK_INTRO) - headings - separators)
 
 
 def discover_agents(prompts_dir=None):
@@ -309,7 +337,7 @@ def fill_placeholders(text, project_description):
         name = match.group(1) or match.group(2)
         if name == "INTERACTION_MODE":
             return "autonomous"
-        if "DESCRIPTION" in name:
+        if "DESCRIPTION" in name.upper():
             return project_description
         return "UNKNOWN"
     return PLACEHOLDER_RE.sub(replace, text)
